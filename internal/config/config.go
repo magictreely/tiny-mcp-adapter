@@ -35,7 +35,6 @@ type Config struct {
 	ResultTextMaxChars        int
 	FallbackMaxTotalChars     int
 	FallbackMaxCharsPerResult int
-	LogQueryText              bool
 }
 
 // LoadFromEnv 从环境变量加载配置，并在启动期拒绝缺失或越界参数。
@@ -56,7 +55,6 @@ func LoadFromEnv() (Config, error) {
 		ResultTextMaxChars:        envInt("TINY_RAG_MCP_RESULT_TEXT_MAX_CHARS", 1200),
 		FallbackMaxTotalChars:     envInt("TINY_RAG_MCP_FALLBACK_MAX_TOTAL_CHARS", 4000),
 		FallbackMaxCharsPerResult: envInt("TINY_RAG_MCP_FALLBACK_MAX_CHARS_PER_RESULT", 500),
-		LogQueryText:              strings.EqualFold(os.Getenv("TINY_RAG_MCP_LOG_QUERY_TEXT"), "true"),
 	}
 	cfg.Scopes = loadScopes()
 	if err := cfg.Validate(); err != nil {

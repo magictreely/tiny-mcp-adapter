@@ -142,7 +142,17 @@ curl http://127.0.0.1:18100/readyz
 curl http://127.0.0.1:18100/metrics
 ```
 
-## 7. tinyflow 注册
+## 7. 结构化日志
+
+adapter 会向 stdout 输出 JSON 结构化日志，用于排查 MCP tool 调用和直接下游 `tiny_rag` HTTP 调用。日志默认不记录 `query` 原文、不记录上游完整响应，也不做本地落盘。
+
+每次 tool 调用会记录 `event=mcp_tool_call`，包含 `trace_id`、`adapter_request_id`、`caller_request_id`、`tool`、`status`、`error_code`、`knowledge_scope`、`duration_ms`。
+
+每次直接下游调用会记录 `event=downstream_call`，包含 `trace_id`、`adapter_request_id`、`caller_request_id`、`downstream_service=tiny_rag`、`downstream_endpoint`、`status`、`error_code`、`duration_ms`、`retry`。
+
+如果调用方传入 `X-Request-ID` 或 `X-Correlation-ID`，adapter 会把它作为 `trace_id` 和 `caller_request_id`，并向响应头写回 `X-Request-ID`。如果调用方没有传，adapter 会生成 `mcp-trace-*` 和 `mcp-adapter-*` ID。
+
+## 8. tinyflow 注册
 
 在 tinyflow 工具系统中注册 streamable HTTP MCP 服务：
 
@@ -174,7 +184,7 @@ rag_health
 }
 ```
 
-## 8. 故障排查
+## 9. 故障排查
 
 如果 `/readyz` 失败，先确认 `tiny_rag` 容器名是否真的是 `tiny_rag`，并且它和 adapter 是否都在 `tiny-agent-net` 网络。
 
