@@ -12,6 +12,7 @@ import (
 	"tiny-rag-mcp-adapter/internal/config"
 	"tiny-rag-mcp-adapter/internal/formatting"
 	"tiny-rag-mcp-adapter/internal/metrics"
+	"tiny-rag-mcp-adapter/internal/observability"
 	"tiny-rag-mcp-adapter/internal/retry"
 	"tiny-rag-mcp-adapter/internal/tinyrag"
 )
@@ -51,6 +52,7 @@ func NewService(cfg config.Config, upstream TinyRAGClient, registry *metrics.Reg
 
 // RagSearch 执行受限的知识库检索，并返回结构化证据和文本 fallback。
 func (s *Service) RagSearch(ctx context.Context, input SearchInput) (formatting.Output, string, error) {
+	ctx = observability.EnsureContext(ctx)
 	start := time.Now()
 	s.metrics.IncInflight()
 	scopeName := strings.TrimSpace(input.KnowledgeScope)
@@ -59,6 +61,7 @@ func (s *Service) RagSearch(ctx context.Context, input SearchInput) (formatting.
 	scope, err := s.validateSearchInput(input)
 	if err != nil {
 		s.metrics.ObserveToolCall("rag_search", "error", errorCode(err), scopeName, time.Since(start))
+		observability.LogToolCall(ctx, "rag_search", "error", errorCode(err), scopeName, time.Since(start))
 		return formatting.Output{}, "", err
 	}
 	if scopeName == "" {
@@ -78,14 +81,18 @@ func (s *Service) RagSearch(ctx context.Context, input SearchInput) (formatting.
 	}
 
 	var response tinyrag.SearchResponse
+	attempt := 0
 	err = retry.Do(retry.Policy{
 		MaxRetries: s.cfg.UpstreamMaxRetries,
 		BaseDelay:  s.cfg.RetryBaseDelay,
 		MaxDelay:   s.cfg.RetryMaxDelay,
 	}, func() error {
+		retryAttempt := attempt > 0
+		attempt++
 		callStart := time.Now()
-		resp, callErr := s.upstream.Search(ctx, request)
-		s.observeUpstream("/api/v1/search", callErr, time.Since(callStart))
+		resp, callErr := s.upstream.Search(tinyrag.WithRequestID(ctx, observability.DownstreamRequestID(ctx)), request)
+		callDuration := time.Since(callStart)
+		s.observeUpstream(ctx, "/api/v1/search", callErr, callDuration, retryAttempt)
 		if callErr != nil {
 			if isRetryable(callErr) {
 				s.metrics.IncRetry("/api/v1/search", errorCode(callErr))
@@ -97,6 +104,7 @@ func (s *Service) RagSearch(ctx context.Context, input SearchInput) (formatting.
 	})
 	if err != nil {
 		s.metrics.ObserveToolCall("rag_search", "error", errorCode(err), scopeName, time.Since(start))
+		observability.LogToolCall(ctx, "rag_search", "error", errorCode(err), scopeName, time.Since(start))
 		return formatting.Output{}, "", err
 	}
 
@@ -111,20 +119,36 @@ func (s *Service) RagSearch(ctx context.Context, input SearchInput) (formatting.
 		FallbackMaxCharsPerResult: s.cfg.FallbackMaxCharsPerResult,
 	})
 	s.metrics.ObserveToolCall("rag_search", "success", "", scopeName, time.Since(start))
+	observability.LogToolCall(ctx, "rag_search", "success", "", scopeName, time.Since(start))
 	return output, fallback, nil
 }
 
 // RagHealth 通过 MCP 工具路径检查 adapter 和上游 tiny_rag 可用性。
 func (s *Service) RagHealth(ctx context.Context) (HealthOutput, error) {
+	ctx = observability.EnsureContext(ctx)
 	start := time.Now()
+
+	out, err := s.Health(ctx)
+	if err != nil {
+		s.metrics.ObserveToolCall("rag_health", "error", errorCode(err), s.cfg.DefaultScope, time.Since(start))
+		observability.LogToolCall(ctx, "rag_health", "error", errorCode(err), s.cfg.DefaultScope, time.Since(start))
+		return HealthOutput{}, err
+	}
+	s.metrics.ObserveToolCall("rag_health", "success", "", s.cfg.DefaultScope, time.Since(start))
+	observability.LogToolCall(ctx, "rag_health", "success", "", s.cfg.DefaultScope, time.Since(start))
+	return out, nil
+}
+
+// Health 检查 adapter 和上游 tiny_rag 可用性，不记录 MCP tool 调用日志。
+func (s *Service) Health(ctx context.Context) (HealthOutput, error) {
+	ctx = observability.EnsureContext(ctx)
 	s.metrics.IncInflight()
 	defer s.metrics.DecInflight()
 
 	callStart := time.Now()
-	status, err := s.upstream.Health(ctx)
-	s.observeUpstream("/health", err, time.Since(callStart))
+	status, err := s.upstream.Health(tinyrag.WithRequestID(ctx, observability.DownstreamRequestID(ctx)))
+	s.observeUpstream(ctx, "/health", err, time.Since(callStart), false)
 	if err != nil {
-		s.metrics.ObserveToolCall("rag_health", "error", errorCode(err), s.cfg.DefaultScope, time.Since(start))
 		return HealthOutput{}, err
 	}
 	out := HealthOutput{
@@ -134,7 +158,6 @@ func (s *Service) RagHealth(ctx context.Context) (HealthOutput, error) {
 		ConfiguredScopes: s.configuredScopes(),
 		DefaultScope:     s.cfg.DefaultScope,
 	}
-	s.metrics.ObserveToolCall("rag_health", "success", "", s.cfg.DefaultScope, time.Since(start))
 	return out, nil
 }
 
@@ -170,7 +193,7 @@ func (s *Service) configuredScopes() []string {
 	return scopes
 }
 
-func (s *Service) observeUpstream(endpoint string, err error, duration time.Duration) {
+func (s *Service) observeUpstream(ctx context.Context, endpoint string, err error, duration time.Duration, retryAttempt bool) {
 	status := "success"
 	code := ""
 	if err != nil {
@@ -181,6 +204,7 @@ func (s *Service) observeUpstream(endpoint string, err error, duration time.Dura
 		}
 	}
 	s.metrics.ObserveUpstream(endpoint, status, code, duration)
+	observability.LogDownstreamCall(ctx, "tiny_rag", endpoint, status, code, duration, retryAttempt)
 }
 
 func fillResponseDefaults(resp *tinyrag.SearchResponse, req tinyrag.SearchRequest) {

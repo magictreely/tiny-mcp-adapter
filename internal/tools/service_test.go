@@ -1,14 +1,18 @@
 package tools
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"log/slog"
 	"strings"
 	"testing"
 	"time"
 
 	"tiny-rag-mcp-adapter/internal/apperror"
 	"tiny-rag-mcp-adapter/internal/config"
+	"tiny-rag-mcp-adapter/internal/observability"
 	"tiny-rag-mcp-adapter/internal/retry"
 	"tiny-rag-mcp-adapter/internal/tinyrag"
 )
@@ -161,4 +165,137 @@ func TestSearchRejectsLargeSerializedInput(t *testing.T) {
 		t.Fatalf("expected request size error")
 	}
 	assertCode(t, err, "REQUEST_LIMIT_EXCEEDED")
+}
+
+func TestSearchWritesToolAndDownstreamLogs(t *testing.T) {
+	var buf bytes.Buffer
+	observability.SetLogger(slog.New(slog.NewJSONHandler(&buf, &slog.HandlerOptions{})))
+	t.Cleanup(func() {
+		observability.SetLogger(nil)
+	})
+
+	upstream := &fakeTinyRAG{}
+	service := NewService(testConfig(), upstream, nil)
+	ctx := observability.WithContext(context.Background(), observability.Context{
+		TraceID:             "trace-1",
+		AdapterRequestID:    "adapter-1",
+		CallerRequestID:     "caller-1",
+		DownstreamRequestID: "trace-1",
+	})
+
+	_, _, err := service.RagSearch(ctx, SearchInput{Query: "热处理", KnowledgeScope: "spec"})
+	if err != nil {
+		t.Fatalf("RagSearch() error = %v", err)
+	}
+
+	logs := decodeJSONLogs(t, buf.String())
+	if len(logs) != 2 {
+		t.Fatalf("log count = %d, logs = %#v", len(logs), logs)
+	}
+	if logs[0]["event"] != "downstream_call" {
+		t.Fatalf("first event = %v", logs[0]["event"])
+	}
+	if logs[0]["downstream_service"] != "tiny_rag" || logs[0]["downstream_endpoint"] != "/api/v1/search" {
+		t.Fatalf("unexpected downstream log: %#v", logs[0])
+	}
+	if logs[1]["event"] != "mcp_tool_call" {
+		t.Fatalf("second event = %v", logs[1]["event"])
+	}
+	if logs[1]["tool"] != "rag_search" || logs[1]["status"] != "success" {
+		t.Fatalf("unexpected tool log: %#v", logs[1])
+	}
+	if logs[1]["trace_id"] != "trace-1" || logs[1]["adapter_request_id"] != "adapter-1" || logs[1]["caller_request_id"] != "caller-1" {
+		t.Fatalf("missing request ids: %#v", logs[1])
+	}
+	if _, ok := logs[1]["query"]; ok {
+		t.Fatalf("tool log must not include query text: %#v", logs[1])
+	}
+}
+
+func TestSearchMarksRetriedDownstreamLog(t *testing.T) {
+	var buf bytes.Buffer
+	observability.SetLogger(slog.New(slog.NewJSONHandler(&buf, &slog.HandlerOptions{})))
+	t.Cleanup(func() {
+		observability.SetLogger(nil)
+	})
+
+	upstream := &fakeTinyRAG{
+		searchErrs: []error{retry.RetryableError{Err: apperror.New("UPSTREAM_UNAVAILABLE", "down")}, nil},
+	}
+	cfg := testConfig()
+	cfg.RetryBaseDelay = time.Nanosecond
+	cfg.RetryMaxDelay = time.Nanosecond
+	service := NewService(cfg, upstream, nil)
+	ctx := observability.WithContext(context.Background(), observability.Context{
+		TraceID:             "trace-2",
+		AdapterRequestID:    "adapter-2",
+		DownstreamRequestID: "trace-2",
+	})
+
+	_, _, err := service.RagSearch(ctx, SearchInput{Query: "热处理"})
+	if err != nil {
+		t.Fatalf("RagSearch() error = %v", err)
+	}
+
+	logs := decodeJSONLogs(t, buf.String())
+	var downstream []map[string]any
+	for _, item := range logs {
+		if item["event"] == "downstream_call" {
+			downstream = append(downstream, item)
+		}
+	}
+	if len(downstream) != 2 {
+		t.Fatalf("downstream log count = %d, logs = %#v", len(downstream), logs)
+	}
+	if downstream[0]["retry"] != false {
+		t.Fatalf("first retry = %v", downstream[0]["retry"])
+	}
+	if downstream[1]["retry"] != true {
+		t.Fatalf("second retry = %v", downstream[1]["retry"])
+	}
+}
+
+func TestSearchGeneratesConsistentIDsWithoutHTTPMiddleware(t *testing.T) {
+	var buf bytes.Buffer
+	observability.SetLogger(slog.New(slog.NewJSONHandler(&buf, &slog.HandlerOptions{})))
+	t.Cleanup(func() {
+		observability.SetLogger(nil)
+	})
+
+	service := NewService(testConfig(), &fakeTinyRAG{}, nil)
+	_, _, err := service.RagSearch(context.Background(), SearchInput{Query: "热处理"})
+	if err != nil {
+		t.Fatalf("RagSearch() error = %v", err)
+	}
+
+	logs := decodeJSONLogs(t, buf.String())
+	if len(logs) != 2 {
+		t.Fatalf("log count = %d, logs = %#v", len(logs), logs)
+	}
+	if logs[0]["trace_id"] == "" || logs[0]["adapter_request_id"] == "" {
+		t.Fatalf("missing generated ids: %#v", logs[0])
+	}
+	if logs[0]["trace_id"] != logs[1]["trace_id"] {
+		t.Fatalf("trace ids differ: %#v", logs)
+	}
+	if logs[0]["adapter_request_id"] != logs[1]["adapter_request_id"] {
+		t.Fatalf("adapter request ids differ: %#v", logs)
+	}
+}
+
+func decodeJSONLogs(t *testing.T, raw string) []map[string]any {
+	t.Helper()
+	lines := strings.Split(strings.TrimSpace(raw), "\n")
+	out := make([]map[string]any, 0, len(lines))
+	for _, line := range lines {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		var item map[string]any
+		if err := json.Unmarshal([]byte(line), &item); err != nil {
+			t.Fatalf("decode log %q: %v", line, err)
+		}
+		out = append(out, item)
+	}
+	return out
 }

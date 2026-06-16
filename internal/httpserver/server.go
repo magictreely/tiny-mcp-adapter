@@ -8,6 +8,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 
 	"tiny-rag-mcp-adapter/internal/metrics"
+	"tiny-rag-mcp-adapter/internal/observability"
 	"tiny-rag-mcp-adapter/internal/tools"
 )
 
@@ -27,7 +28,7 @@ func New(mcpHandler http.Handler, service *tools.Service, registry *metrics.Regi
 			http.Error(w, `{"status":"unavailable","error":"service not configured"}`, http.StatusServiceUnavailable)
 			return
 		}
-		out, err := service.RagHealth(r.Context())
+		out, err := service.Health(r.Context())
 		if err != nil {
 			w.WriteHeader(http.StatusServiceUnavailable)
 			_ = json.NewEncoder(w).Encode(map[string]string{"status": "unavailable", "error": err.Error()})
@@ -38,7 +39,7 @@ func New(mcpHandler http.Handler, service *tools.Service, registry *metrics.Regi
 	if registry != nil {
 		mux.Handle("/metrics", promhttp.HandlerFor(registry.HandlerRegistry(), promhttp.HandlerOpts{}))
 	}
-	return mux
+	return observability.Middleware(mux)
 }
 
 // StreamableHandler 创建 MCP streamable HTTP handler，统一挂载到 /mcp。
